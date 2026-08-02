@@ -1,0 +1,1224 @@
+#!/usr/bin/env bash
+# fedora-diag: read-only diagnostic bundle collector for Fedora/systemd systems.
+# SPDX-License-Identifier: MIT
+
+set -u
+set -o pipefail
+
+readonly PROGRAM_NAME="fedora-diag"
+readonly VERSION="1.0.0"
+readonly DEFAULT_HOURS=2
+readonly DEFAULT_MAX_JOURNAL_ENTRIES=250000
+
+MODE=""
+HOURS="$DEFAULT_HOURS"
+FULL_JOURNAL=0
+REDACT=1
+COLLECT_SMART=1
+MAX_JOURNAL_ENTRIES="$DEFAULT_MAX_JOURNAL_ENTRIES"
+
+WORK_ROOT=""
+BUNDLE_DIR=""
+BUNDLE_NAME=""
+ARCHIVE_PATH=""
+SUDO_KEEPALIVE_PID=""
+COLLECTION_ERRORS=""
+OPTIONAL_SKIPS=""
+ROOT_PREFIX=()
+
+# Use deterministic English command output where possible while retaining UTF-8.
+if locale -a 2>/dev/null | grep -Eiq '^C\.(UTF-8|utf8)$'; then
+    export LC_ALL=C.UTF-8
+else
+    export LC_ALL=C
+fi
+export SYSTEMD_PAGER=cat
+export PAGER=cat
+umask 077
+
+# Keep collection and compression from competing aggressively with an already
+# overloaded desktop. Child processes inherit these priorities.
+if command -v renice >/dev/null 2>&1; then
+    renice 10 -p $$ >/dev/null 2>&1 || true
+fi
+if command -v ionice >/dev/null 2>&1; then
+    ionice -c 3 -p $$ >/dev/null 2>&1 || true
+fi
+
+print_usage() {
+    cat <<'USAGE'
+Usage:
+  fedora-diag post-reboot [options]
+  fedora-diag live [options]
+  fedora-diag [options]                 # interactive mode when run in a terminal
+
+Modes:
+  post-reboot   Collect the previous boot after a crash, forced reboot, freeze,
+                kernel panic, power loss, or otherwise abnormal shutdown.
+  live          Collect the current boot and the last two hours of logs and live
+                runtime state without restarting or terminating applications.
+
+Aliases:
+  crash, previous, after-reboot         Same as post-reboot
+  current                              Same as live
+
+Options:
+  --hours N          Live mode time window in hours (default: 2; range: 1-168).
+  --full-journal     Do not cap the main journal at 250000 entries. This can make
+                     the archive very large on systems with a log storm.
+  --no-redact        Do not perform best-effort redaction of usernames, hostname,
+                     IP/MAC addresses, serial numbers, and common secret patterns.
+  --no-smart         Skip read-only SMART/NVMe health queries.
+  -h, --help         Show this help.
+  --version          Show the program version.
+
+Output:
+  Exactly one .tar.gz archive is created in the invoking user's home directory.
+  Temporary files are kept outside the home directory and removed automatically.
+USAGE
+}
+
+info() {
+    printf '[%s] %s\n' "$PROGRAM_NAME" "$*"
+}
+
+warn() {
+    printf '[%s] WARNING: %s\n' "$PROGRAM_NAME" "$*" >&2
+}
+
+die() {
+    printf '[%s] ERROR: %s\n' "$PROGRAM_NAME" "$*" >&2
+    exit 1
+}
+
+cleanup() {
+    local rc=$?
+    if [[ -n "${SUDO_KEEPALIVE_PID:-}" ]]; then
+        kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+        wait "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    fi
+    if [[ -n "${WORK_ROOT:-}" && -d "${WORK_ROOT:-}" ]]; then
+        rm -rf -- "$WORK_ROOT"
+    fi
+    return "$rc"
+}
+
+on_signal() {
+    warn "collection interrupted; no partial archive will be left in the home directory"
+    exit 130
+}
+
+trap cleanup EXIT
+trap on_signal INT TERM HUP
+
+have() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+run_root() {
+    "${ROOT_PREFIX[@]}" "$@"
+}
+
+record_error() {
+    local rel="$1"
+    local rc="$2"
+    local description="$3"
+    printf '%s\trc=%s\t%s\n' "$rel" "$rc" "$description" >> "$COLLECTION_ERRORS"
+}
+
+record_optional_skip() {
+    printf '%s\n' "$1" >> "$OPTIONAL_SKIPS"
+}
+
+format_command() {
+    printf '%q ' "$@"
+}
+
+collect_cmd() {
+    local scope="$1"
+    local timeout_seconds="$2"
+    local relpath="$3"
+    local description="$4"
+    shift 4
+
+    local outfile="$BUNDLE_DIR/$relpath"
+    local rc=0
+    mkdir -p -- "$(dirname -- "$outfile")"
+
+    {
+        printf 'Description: %s\n' "$description"
+        printf 'Captured:    %s\n' "$(date --iso-8601=ns 2>/dev/null || date)"
+        printf 'Privilege:   %s\n' "$scope"
+        printf 'Command:     '
+        format_command "$@"
+        printf '\n\n'
+
+        if [[ "$scope" == "root" ]]; then
+            run_root timeout --signal=TERM --kill-after=5s "${timeout_seconds}s" "$@"
+            rc=$?
+        else
+            timeout --signal=TERM --kill-after=5s "${timeout_seconds}s" "$@"
+            rc=$?
+        fi
+
+        printf '\n[collector exit status: %s]\n' "$rc"
+    } > "$outfile" 2>&1
+
+    if (( rc != 0 )); then
+        record_error "$relpath" "$rc" "$description"
+    fi
+    return 0
+}
+
+collect_shell() {
+    local scope="$1"
+    local timeout_seconds="$2"
+    local relpath="$3"
+    local description="$4"
+    local script="$5"
+    collect_cmd "$scope" "$timeout_seconds" "$relpath" "$description" bash -o pipefail -c "$script"
+}
+
+collect_optional_cmd() {
+    local scope="$1"
+    local timeout_seconds="$2"
+    local relpath="$3"
+    local description="$4"
+    local command_name="$5"
+    shift 5
+
+    if have "$command_name"; then
+        collect_cmd "$scope" "$timeout_seconds" "$relpath" "$description" "$command_name" "$@"
+    else
+        mkdir -p -- "$(dirname -- "$BUNDLE_DIR/$relpath")"
+        printf 'Optional command not installed: %s\n' "$command_name" > "$BUNDLE_DIR/$relpath"
+        record_optional_skip "$command_name — $description"
+    fi
+}
+
+collect_optional_shell() {
+    local scope="$1"
+    local timeout_seconds="$2"
+    local relpath="$3"
+    local description="$4"
+    local required_command="$5"
+    local script="$6"
+
+    if have "$required_command"; then
+        collect_shell "$scope" "$timeout_seconds" "$relpath" "$description" "$script"
+    else
+        mkdir -p -- "$(dirname -- "$BUNDLE_DIR/$relpath")"
+        printf 'Optional command not installed: %s\n' "$required_command" > "$BUNDLE_DIR/$relpath"
+        record_optional_skip "$required_command — $description"
+    fi
+}
+
+parse_arguments() {
+    while (( $# > 0 )); do
+        case "$1" in
+            post-reboot|crash|previous|after-reboot)
+                [[ -z "$MODE" ]] || die "only one mode may be specified"
+                MODE="post-reboot"
+                ;;
+            live|current)
+                [[ -z "$MODE" ]] || die "only one mode may be specified"
+                MODE="live"
+                ;;
+            --hours)
+                shift
+                (( $# > 0 )) || die "--hours requires an integer"
+                HOURS="$1"
+                ;;
+            --full-journal)
+                FULL_JOURNAL=1
+                ;;
+            --no-redact)
+                REDACT=0
+                ;;
+            --no-smart)
+                COLLECT_SMART=0
+                ;;
+            -h|--help)
+                print_usage
+                exit 0
+                ;;
+            --version)
+                printf '%s %s\n' "$PROGRAM_NAME" "$VERSION"
+                exit 0
+                ;;
+            --)
+                shift
+                break
+                ;;
+            *)
+                die "unknown argument: $1"
+                ;;
+        esac
+        shift
+    done
+
+    if [[ -z "$MODE" ]]; then
+        if [[ -t 0 && -t 1 ]]; then
+            cat <<'MENU'
+Select collection mode:
+  1) post-reboot — previous boot after a crash or forced restart
+  2) live        — current boot and the last two hours, without restarting
+MENU
+            printf 'Choice [1/2]: '
+            local choice=""
+            IFS= read -r choice
+            case "$choice" in
+                1) MODE="post-reboot" ;;
+                2) MODE="live" ;;
+                *) die "invalid selection" ;;
+            esac
+        else
+            print_usage >&2
+            exit 2
+        fi
+    fi
+
+    [[ "$HOURS" =~ ^[0-9]+$ ]] || die "--hours must be an integer"
+    (( HOURS >= 1 && HOURS <= 168 )) || die "--hours must be between 1 and 168"
+}
+
+require_basics() {
+    # Running the whole program through sudo would lose the user's desktop
+    # session environment and put the archive in root's home. The program asks
+    # for sudo itself only for the commands that need it.
+    if (( EUID == 0 )) && [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+        die "do not run fedora-diag with sudo; run it as your normal user and let it request sudo internally"
+    fi
+
+    local missing=()
+    local cmd
+    for cmd in bash date grep sed awk sort uniq head tail find xargs ps top tar gzip mktemp timeout journalctl systemctl loginctl uname lsblk findmnt df free; do
+        have "$cmd" || missing+=("$cmd")
+    done
+    if (( ${#missing[@]} > 0 )); then
+        die "required commands are missing: ${missing[*]}"
+    fi
+
+    [[ -n "${HOME:-}" && -d "$HOME" && -w "$HOME" ]] || die "HOME is not a writable directory"
+}
+
+setup_privileges() {
+    if (( EUID == 0 )); then
+        ROOT_PREFIX=()
+        return
+    fi
+
+    have sudo || die "sudo is required for kernel, journal, hardware, and crash metadata"
+    info "requesting sudo authentication once for read-only diagnostic commands"
+    sudo -v || die "sudo authentication failed"
+    ROOT_PREFIX=(sudo -n)
+
+    # Keep the sudo timestamp valid while long journal and hardware queries run.
+    (
+        while kill -0 "$$" 2>/dev/null; do
+            sudo -n true 2>/dev/null || exit
+            sleep 45
+        done
+    ) &
+    SUDO_KEEPALIVE_PID=$!
+}
+
+setup_workspace() {
+    local timestamp mode_slug
+    timestamp="$(date +%Y%m%d-%H%M%S)"
+    mode_slug="$MODE"
+    BUNDLE_NAME="fedora-diag-${mode_slug}-${timestamp}"
+    ARCHIVE_PATH="$HOME/${BUNDLE_NAME}.tar.gz"
+
+    if [[ -e "$ARCHIVE_PATH" ]]; then
+        timestamp="$(date +%Y%m%d-%H%M%S)-$$"
+        BUNDLE_NAME="fedora-diag-${mode_slug}-${timestamp}"
+        ARCHIVE_PATH="$HOME/${BUNDLE_NAME}.tar.gz"
+    fi
+
+    local temp_base="/var/tmp"
+    [[ -d "$temp_base" && -w "$temp_base" ]] || temp_base="/tmp"
+    WORK_ROOT="$(mktemp -d "$temp_base/fedora-diag.XXXXXXXX")" || die "failed to create temporary workspace"
+    chmod 700 "$WORK_ROOT"
+    BUNDLE_DIR="$WORK_ROOT/$BUNDLE_NAME"
+    mkdir -p "$BUNDLE_DIR"/{10-journal,20-system,30-runtime,40-hardware,50-storage,60-graphics-input,70-network,80-crash,90-config}
+
+    COLLECTION_ERRORS="$BUNDLE_DIR/98-collection-errors.txt"
+    OPTIONAL_SKIPS="$BUNDLE_DIR/97-optional-tools-not-installed.txt"
+    : > "$COLLECTION_ERRORS"
+    : > "$OPTIONAL_SKIPS"
+}
+
+write_manifest() {
+    local current_boot_id previous_boot_id target_boot_id
+    current_boot_id="$(tr -d '-' < /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+    previous_boot_id="$(run_root timeout --signal=TERM --kill-after=5s 20s journalctl --list-boots --no-pager 2>/dev/null | awk '$1 == -1 {print $2; exit}')"
+    if [[ "$MODE" == "post-reboot" ]]; then
+        target_boot_id="$previous_boot_id"
+    else
+        target_boot_id="$current_boot_id"
+    fi
+
+    cat > "$BUNDLE_DIR/00-manifest.txt" <<EOF_MANIFEST
+Collector:              $PROGRAM_NAME $VERSION
+Mode:                   $MODE
+Capture started:        $(date --iso-8601=ns 2>/dev/null || date)
+Invoking UID:           $(id -u)
+Invoking user:          $(id -un)
+Hostname:               $(hostname 2>/dev/null || printf unknown)
+Current boot ID:        ${current_boot_id:-unknown}
+Previous boot ID:       ${previous_boot_id:-not-available}
+Target boot ID:         ${target_boot_id:-not-available}
+Live window:            ${HOURS} hour(s)
+Main journal cap:       $([[ "$FULL_JOURNAL" -eq 1 ]] && printf unlimited || printf '%s entries' "$MAX_JOURNAL_ENTRIES")
+Best-effort redaction:  $([[ "$REDACT" -eq 1 ]] && printf enabled || printf disabled)
+SMART/NVMe queries:     $([[ "$COLLECT_SMART" -eq 1 ]] && printf enabled || printf disabled)
+Output policy:          one final .tar.gz in the invoking user's home directory
+Collection behavior:   read-only; no service restart, logout, reboot, fsck, scrub, or core/vmcore binary inclusion
+EOF_MANIFEST
+
+    printf '%s' "$target_boot_id" > "$WORK_ROOT/target_boot_id"
+}
+
+journal_args_for_target() {
+    if [[ "$MODE" == "post-reboot" ]]; then
+        printf '%s\0' -b -1
+    else
+        printf '%s\0' -b 0 --since "$HOURS hours ago"
+    fi
+}
+
+collect_journals() {
+    info "collecting system, kernel, user-session, and recovery journals"
+
+    local target_args=()
+    local line_args=()
+    while IFS= read -r -d '' item; do target_args+=("$item"); done < <(journal_args_for_target)
+    if (( FULL_JOURNAL == 0 )); then
+        line_args=(-n "$MAX_JOURNAL_ENTRIES")
+    fi
+
+    collect_cmd root 60 "10-journal/00-boot-list.txt" \
+        "Boot IDs and first/last journal timestamps" \
+        journalctl --list-boots --no-pager
+
+    collect_cmd root 300 "10-journal/01-target-system-journal.txt" \
+        "Target boot system journal (all priorities; newest entries capped unless --full-journal)" \
+        journalctl -a --no-pager -o short-precise "${target_args[@]}" "${line_args[@]}"
+
+    collect_cmd root 240 "10-journal/02-target-kernel-journal.txt" \
+        "Target boot kernel journal" \
+        journalctl -a -k --no-pager -o short-monotonic "${target_args[@]}" -n 150000
+
+    collect_cmd root 180 "10-journal/03-target-warning-alert.txt" \
+        "Target boot warning through emergency messages" \
+        journalctl -a --no-pager -o short-precise "${target_args[@]}" -p warning..alert -n 150000
+
+    collect_cmd root 120 "10-journal/04-target-error-alert.txt" \
+        "Target boot error through emergency messages" \
+        journalctl -a --no-pager -o short-precise "${target_args[@]}" -p err..alert -n 100000
+
+    collect_cmd root 120 "10-journal/05-target-last-10000.txt" \
+        "Last 10000 entries from the target boot" \
+        journalctl -a --no-pager -o short-precise "${target_args[@]}" -n 10000
+
+    collect_cmd user 180 "10-journal/06-target-user-journal.txt" \
+        "Invoking user's journal for the target boot/window" \
+        journalctl --user -a --no-pager -o short-precise "${target_args[@]}" -n 150000
+
+    collect_cmd root 120 "10-journal/07-target-coredump-services.txt" \
+        "systemd-coredump and crash-related service messages in target boot/window" \
+        journalctl -a --no-pager -o short-precise "${target_args[@]}" \
+        -u 'systemd-coredump*' -u systemd-pstore.service -u kdump.service -n 50000
+
+    collect_cmd root 120 "10-journal/08-target-display-login-services.txt" \
+        "Display manager, session, suspend/resume, and getty service messages" \
+        journalctl -a --no-pager -o short-precise "${target_args[@]}" \
+        -u gdm.service -u systemd-logind.service -u 'getty@*' -u 'autovt@*' \
+        -u systemd-suspend.service -u systemd-hibernate.service -u systemd-sleep -n 50000
+
+    if [[ "$MODE" == "post-reboot" ]]; then
+        collect_cmd root 180 "10-journal/09-current-boot-after-recovery.txt" \
+            "Current boot messages after the crash/reboot, including mount recovery and startup failures" \
+            journalctl -a -b 0 --no-pager -o short-precise -n 50000
+
+        collect_cmd root 120 "10-journal/10-current-boot-kernel-after-recovery.txt" \
+            "Current boot kernel messages after the crash/reboot" \
+            journalctl -a -k -b 0 --no-pager -o short-monotonic -n 50000
+    fi
+
+    local suspect_regex
+    suspect_regex='panic|kernel BUG|Oops:|Call Trace:|segfault|dumped core|coredump|out of memory|oom-kill|Killed process|hung task|blocked for more than|soft lockup|hard LOCKUP|watchdog|RCU.*stall|NVRM|Xid|fallen off the bus|amdgpu.*(error|timeout|reset|fault)|i915.*(error|hang|reset|fault)|drm.*(error|timeout|failed|hang)|GPU.*(hang|reset|fault|timeout)|nvme.*(timeout|reset|error|abort)|I/O error|Buffer I/O|blk_update|BTRFS.*(error|corrupt|csum|abort)|EXT4-fs.*error|XFS.*error|AER:|PCIe Bus Error|mce:|Machine check|Hardware Error|EDAC|thermal|throttl|ACPI.*Error|USB.*(disconnect|reset|error)|systemd-coredump|timed out|timeout|unresponsive|not responding|failed with result|sysrq|Magic SysRq|suspend|resume|hibernate|avc:.*denied|SELinux.*denied|read-only file system|journal.*corrupt'
+
+    collect_shell user 120 "10-journal/11-suspected-events.txt" \
+        "Broad keyword extraction from collected target journals" \
+        "grep -Eain '$suspect_regex' '$BUNDLE_DIR/10-journal/01-target-system-journal.txt' '$BUNDLE_DIR/10-journal/02-target-kernel-journal.txt' '$BUNDLE_DIR/10-journal/06-target-user-journal.txt' 2>/dev/null || true"
+
+    collect_shell user 120 "10-journal/12-repeated-messages.txt" \
+        "Most frequently repeated recent journal messages; useful for detecting log storms" \
+        "tail -n 100000 '$BUNDLE_DIR/10-journal/01-target-system-journal.txt' 2>/dev/null | sed -E 's/^[^ ]+ [^ ]+ //; s/\\[[0-9]+\\]/[PID]/g; s/([[:space:]])[0-9]{6,}/\\1<N>/g' | sort | uniq -c | sort -nr | head -n 300 || true"
+}
+
+collect_system_baseline() {
+    info "collecting operating-system, boot, service, package, and security state"
+
+    collect_shell user 60 "20-system/00-identity-time.txt" \
+        "Operating system, kernel, boot, time, and environment identity" \
+        'echo "===== CAPTURE TIME ====="; date --iso-8601=ns 2>/dev/null || date; echo;
+         echo "===== RELEASE ====="; cat /etc/fedora-release /etc/os-release 2>/dev/null; echo;
+         echo "===== KERNEL ====="; uname -a; cat /proc/version 2>/dev/null; echo;
+         echo "===== KERNEL COMMAND LINE ====="; cat /proc/cmdline 2>/dev/null; echo;
+         echo "===== SYSTEMD ====="; systemd --version 2>/dev/null; echo;
+         echo "===== HOST ====="; hostnamectl 2>&1; echo;
+         echo "===== TIME ====="; timedatectl 2>&1; echo;
+         echo "===== UPTIME ====="; uptime; cat /proc/uptime 2>/dev/null; who -b 2>/dev/null; echo;
+         echo "===== VIRTUALIZATION ====="; systemd-detect-virt --vm 2>&1; systemd-detect-virt --container 2>&1; echo;
+         echo "===== SESSION ENVIRONMENT ====="; printf "XDG_SESSION_ID=%s\nXDG_SESSION_TYPE=%s\nXDG_CURRENT_DESKTOP=%s\nWAYLAND_DISPLAY=%s\nDISPLAY=%s\n" "${XDG_SESSION_ID:-}" "${XDG_SESSION_TYPE:-}" "${XDG_CURRENT_DESKTOP:-}" "${WAYLAND_DISPLAY:-}" "${DISPLAY:-}"'
+
+    collect_shell user 90 "20-system/01-sessions-seats.txt" \
+        "Logind sessions, users, seats, and terminal ownership" \
+        'echo "===== SESSIONS ====="; loginctl list-sessions --no-pager 2>&1; echo;
+         echo "===== USERS ====="; loginctl list-users --no-pager 2>&1; echo;
+         echo "===== SEATS ====="; loginctl list-seats --no-pager 2>&1; echo;
+         echo "===== SEAT0 ====="; loginctl seat-status seat0 --no-pager 2>&1; echo;
+         echo "===== WHO ====="; who -a 2>&1; echo;
+         echo "===== W ====="; w 2>&1; echo;
+         for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk "{print \$1}"); do echo; echo "----- session $s -----"; loginctl show-session "$s" --all 2>&1; done'
+
+    collect_shell user 90 "20-system/02-service-state.txt" \
+        "Failed, activating, deactivating, and queued system/user units" \
+        'echo "===== FAILED SYSTEM UNITS ====="; systemctl --failed --no-pager -l 2>&1; echo;
+         echo "===== SYSTEM JOBS ====="; systemctl list-jobs --no-pager 2>&1; echo;
+         echo "===== NON-STABLE SYSTEM UNITS ====="; systemctl list-units --all --state=failed,activating,deactivating --no-pager -l 2>&1; echo;
+         echo "===== FAILED USER UNITS ====="; systemctl --user --failed --no-pager -l 2>&1; echo;
+         echo "===== USER JOBS ====="; systemctl --user list-jobs --no-pager 2>&1; echo;
+         echo "===== NON-STABLE USER UNITS ====="; systemctl --user list-units --all --state=failed,activating,deactivating --no-pager -l 2>&1'
+
+    collect_shell user 120 "20-system/03-boot-performance.txt" \
+        "Current boot timing, slow units, critical chain, and boot loader state" \
+        'echo "===== SYSTEMD ANALYZE TIME ====="; systemd-analyze time 2>&1; echo;
+         echo "===== SYSTEMD ANALYZE BLAME ====="; systemd-analyze blame --no-pager 2>&1 | head -n 300; echo;
+         echo "===== SYSTEMD CRITICAL CHAIN ====="; systemd-analyze critical-chain --no-pager 2>&1; echo;
+         echo "===== BOOTCTL ====="; bootctl status 2>&1; echo;
+         echo "===== KERNEL INSTALLS ====="; command -v grubby >/dev/null && grubby --info=ALL 2>&1 || true'
+
+    collect_shell root 120 "20-system/04-kernel-runtime.txt" \
+        "Kernel taint, watchdog, SysRq, modules, interrupts, and softirqs" \
+        'echo "===== TAINT ====="; cat /proc/sys/kernel/tainted 2>/dev/null; echo;
+         echo "===== LOCKDOWN ====="; cat /sys/kernel/security/lockdown 2>/dev/null; echo;
+         echo "===== SYSRQ/WATCHDOG ====="; sysctl kernel.sysrq kernel.watchdog kernel.soft_watchdog kernel.nmi_watchdog kernel.hung_task_timeout_secs kernel.panic kernel.panic_on_oops 2>&1; echo;
+         echo "===== LOADED MODULES ====="; lsmod 2>&1; echo;
+         echo "===== INTERRUPTS ====="; cat /proc/interrupts 2>/dev/null; echo;
+         echo "===== SOFTIRQS ====="; cat /proc/softirqs 2>/dev/null; echo;
+         echo "===== LOCKS ====="; cat /proc/locks 2>/dev/null'
+
+    collect_shell root 120 "20-system/05-security-selinux-audit.txt" \
+        "SELinux, Secure Boot, audit status, and recent access denials" \
+        'echo "===== SELINUX ====="; command -v getenforce >/dev/null && getenforce 2>&1 || true; command -v sestatus >/dev/null && sestatus 2>&1 || true; echo;
+         echo "===== SECURE BOOT ====="; command -v mokutil >/dev/null && mokutil --sb-state 2>&1 || true; echo;
+         echo "===== AUDIT STATUS ====="; command -v auditctl >/dev/null && auditctl -s 2>&1 || true; echo;
+         echo "===== AVC/SELINUX EVENTS TODAY ====="; command -v ausearch >/dev/null && ausearch -m AVC,USER_AVC,SELINUX_ERR,USER_SELINUX_ERR -ts today 2>&1 | tail -n 30000 || true'
+
+    collect_shell root 180 "20-system/06-packages-updates.txt" \
+        "Recent package transactions and versions of diagnostic-critical components" \
+        'echo "===== RPM-OSTREE ====="; command -v rpm-ostree >/dev/null && rpm-ostree status 2>&1 || true; echo;
+         echo "===== DNF HISTORY ====="; if command -v dnf5 >/dev/null; then dnf5 history list 2>&1 | head -n 80; elif command -v dnf >/dev/null; then dnf history list 2>&1 | head -n 80; fi; echo;
+         echo "===== LAST DNF TRANSACTIONS ====="; if command -v dnf5 >/dev/null; then dnf5 history info last 2>&1; dnf5 history info last-1 2>&1; dnf5 history info last-2 2>&1; elif command -v dnf >/dev/null; then dnf history info last 2>&1; dnf history info last-1 2>&1; dnf history info last-2 2>&1; fi; echo;
+         echo "===== RECENTLY INSTALLED/UPDATED RPM PACKAGES ====="; rpm -qa --last 2>&1 | head -n 400; echo;
+         echo "===== CRITICAL PACKAGE VERSIONS ====="; rpm -qa 2>/dev/null | sort | grep -Ei "^(kernel|systemd|glibc|linux-firmware|mesa|gnome-shell|mutter|gdm|xorg-x11|wayland|akmod|kmod|xorg-x11-drv-nvidia|nvidia|btrfs-progs|xfsprogs|e2fsprogs|lvm2|device-mapper|NetworkManager|pipewire|wireplumber|bluez|qemu|libvirt|podman|docker|android)" || true; echo;
+         echo "===== FLATPAK APPLICATIONS/RUNTIMES ====="; command -v flatpak >/dev/null && flatpak list --columns=application,ref,version,branch,installation 2>&1 || true'
+
+    collect_shell root 120 "20-system/07-journal-status.txt" \
+        "Journal persistence, storage use, and journal service status" \
+        'echo "===== JOURNAL DISK USAGE ====="; journalctl --disk-usage 2>&1; echo;
+         echo "===== JOURNAL PATHS ====="; ls -ld /var/log/journal /run/log/journal 2>&1; find /var/log/journal /run/log/journal -maxdepth 2 -type f -printf "%s %TY-%Tm-%Td %TH:%TM:%TS %p\n" 2>/dev/null | sort -nr | head -n 200; echo;
+         echo "===== JOURNALD STATUS ====="; systemctl status systemd-journald.service systemd-journal-flush.service --no-pager -l 2>&1'
+}
+
+collect_runtime_state() {
+    info "collecting process, memory, pressure, scheduler, and cgroup state"
+
+    collect_shell user 90 "30-runtime/00-processes-by-cpu.txt" \
+        "Process snapshot sorted by CPU, with wait channel and sanitized command line later" \
+        'ps -eo user,pid,ppid,tty,stat,ni,pri,psr,pcpu,pmem,rss,vsz,etimes,wchan:32,comm,args --sort=-pcpu 2>&1'
+
+    collect_shell user 90 "30-runtime/01-processes-by-memory.txt" \
+        "Process snapshot sorted by resident memory" \
+        'ps -eo user,pid,ppid,tty,stat,ni,pri,psr,pcpu,pmem,rss,vsz,etimes,wchan:32,comm,args --sort=-rss 2>&1'
+
+    collect_shell user 30 "30-runtime/02-top.txt" \
+        "Two batch-mode top snapshots one second apart" \
+        'top -b -w 512 -d 1 -n 2 2>&1'
+
+    collect_shell root 90 "30-runtime/03-memory-pressure.txt" \
+        "Memory, swap, pressure stall information, slab, zones, and virtual memory counters" \
+        'echo "===== FREE ====="; free -h; echo;
+         echo "===== MEMINFO ====="; cat /proc/meminfo; echo;
+         echo "===== SWAP ====="; swapon --show --bytes 2>&1; echo;
+         echo "===== PRESSURE ====="; for f in /proc/pressure/*; do echo "--- $f"; cat "$f"; done; echo;
+         echo "===== VMSTAT ====="; vmstat -s 2>&1; echo;
+         echo "===== ZONEINFO ====="; cat /proc/zoneinfo 2>/dev/null; echo;
+         echo "===== SLABINFO TOP ====="; command -v slabtop >/dev/null && slabtop -o -s c 2>&1 | head -n 300 || true'
+
+    collect_cmd user 20 "30-runtime/04-vmstat-sample.txt" \
+        "Five one-second virtual-memory and scheduler samples" \
+        vmstat -w 1 5
+
+    collect_optional_cmd user 20 "30-runtime/05-iostat-sample.txt" \
+        "Three one-second extended block-I/O samples" iostat -xz 1 3
+
+    collect_optional_cmd user 20 "30-runtime/06-pidstat-sample.txt" \
+        "Three one-second per-process CPU, memory, and I/O samples" pidstat -durh 1 3
+
+    collect_optional_cmd user 30 "30-runtime/07-systemd-cgtop.txt" \
+        "One systemd cgroup resource-usage snapshot" systemd-cgtop -b -n 1 --depth=4
+
+    collect_shell root 60 "30-runtime/08-blocked-tasks.txt" \
+        "Tasks in uninterruptible sleep and their available kernel stacks" \
+        'echo "===== D-STATE PROCESSES =====";
+         ps -eo pid,ppid,user,stat,wchan:48,comm,args | awk "NR==1 || \$4 ~ /D/";
+         echo;
+         for p in $(ps -eo pid=,stat= | awk "\$2 ~ /D/ {print \$1}" | head -n 100); do
+           echo "----- PID $p -----"; cat "/proc/$p/status" 2>/dev/null; echo "wchan: $(cat /proc/$p/wchan 2>/dev/null)"; cat "/proc/$p/stack" 2>/dev/null; echo;
+         done'
+
+    collect_top_process_details
+
+    collect_shell user 60 "30-runtime/10-containers-vms.txt" \
+        "Active containers, virtual machines, and systemd machines when tools are installed" \
+        'echo "===== SYSTEMD MACHINES ====="; machinectl list --no-pager 2>&1 || true; echo;
+         echo "===== PODMAN ====="; command -v podman >/dev/null && { podman ps --all --no-trunc 2>&1; podman info --debug 2>&1; } || true; echo;
+         echo "===== DOCKER ====="; command -v docker >/dev/null && { docker ps --all --no-trunc 2>&1; docker info 2>&1; } || true; echo;
+         echo "===== LIBVIRT ====="; command -v virsh >/dev/null && { virsh list --all 2>&1; virsh nodeinfo 2>&1; } || true'
+}
+
+collect_top_process_details() {
+    local outfile="$BUNDLE_DIR/30-runtime/09-top-process-details.txt"
+    local pids_file="$WORK_ROOT/top-pids"
+    : > "$pids_file"
+
+    {
+        ps -eo pid= --sort=-pcpu 2>/dev/null | head -n 12
+        ps -eo pid= --sort=-rss 2>/dev/null | head -n 12
+    } | awk '$1 ~ /^[0-9]+$/ && !seen[$1]++ {print $1}' > "$pids_file"
+
+    {
+        echo "Description: Detailed /proc snapshots for the highest CPU and memory consumers"
+        echo "Captured:    $(date --iso-8601=ns 2>/dev/null || date)"
+        echo
+        local pid
+        while IFS= read -r pid; do
+            [[ -d "/proc/$pid" ]] || continue
+            echo "================================================================================"
+            echo "PID $pid"
+            echo "================================================================================"
+            ps -p "$pid" -o user,pid,ppid,tty,stat,ni,pri,psr,pcpu,pmem,rss,vsz,etimes,lstart,wchan:48,comm,args 2>&1
+            echo
+            echo "----- cmdline -----"
+            timeout --signal=TERM --kill-after=1s 3s tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true
+            echo
+            for name in status wchan sched io cgroup limits mountinfo; do
+                echo
+                echo "----- /proc/$pid/$name (capped at 4 MiB) -----"
+                run_root timeout --signal=TERM --kill-after=1s 3s cat "/proc/$pid/$name" 2>&1 | head -c 4194304 || true
+                echo
+            done
+            echo
+            echo "----- kernel stack -----"
+            run_root timeout --signal=TERM --kill-after=1s 3s cat "/proc/$pid/stack" 2>&1 || true
+            echo
+            echo "----- threads -----"
+            timeout --signal=TERM --kill-after=1s 5s ps -L -p "$pid" -o pid,lwp,psr,stat,pcpu,pmem,wchan:48,comm --sort=-pcpu 2>&1 | head -n 400 || true
+            echo
+            echo "----- fd count -----"
+            run_root timeout --signal=TERM --kill-after=1s 3s find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 -printf . 2>/dev/null | wc -c || true
+            echo
+        done < "$pids_file"
+    } > "$outfile" 2>&1
+}
+
+collect_hardware() {
+    info "collecting CPU, memory, PCI, USB, firmware, thermal, and RAS metadata"
+
+    collect_shell root 120 "40-hardware/00-cpu-memory-dmi.txt" \
+        "CPU topology and DMI BIOS/system/baseboard/memory inventory" \
+        'echo "===== CPU ====="; lscpu -e 2>&1; echo; lscpu 2>&1; echo;
+         echo "===== DMI ====="; command -v dmidecode >/dev/null && dmidecode --type 0 --type 1 --type 2 --type 4 --type 16 --type 17 2>&1 || true'
+
+    collect_optional_cmd root 120 "40-hardware/01-lshw-sanitized.txt" \
+        "Sanitized hardware inventory from lshw" lshw -sanitize
+
+    collect_optional_cmd user 60 "40-hardware/02-pci.txt" \
+        "PCI devices, bound kernel drivers, and device capabilities" lspci -nnk -vv
+
+    collect_optional_shell user 60 "40-hardware/03-usb.txt" \
+        "USB device list and topology" lsusb \
+        'echo "===== USB DEVICES ====="; lsusb 2>&1; echo; echo "===== USB TREE ====="; lsusb -t 2>&1'
+
+    collect_optional_cmd user 30 "40-hardware/04-sensors.txt" \
+        "Temperature, voltage, and fan sensors" sensors -A
+
+    collect_shell root 60 "40-hardware/05-thermal-power.txt" \
+        "Kernel thermal zones, cooling devices, power supplies, and CPU frequency state" \
+        'echo "===== THERMAL ZONES =====";
+         for z in /sys/class/thermal/thermal_zone*; do [ -d "$z" ] || continue; echo "--- $z"; for f in type temp mode policy; do [ -r "$z/$f" ] && printf "%s=" "$f" && cat "$z/$f"; done; done; echo;
+         echo "===== COOLING DEVICES =====";
+         for c in /sys/class/thermal/cooling_device*; do [ -d "$c" ] || continue; echo "--- $c"; for f in type cur_state max_state; do [ -r "$c/$f" ] && printf "%s=" "$f" && cat "$c/$f"; done; done; echo;
+         echo "===== POWER SUPPLIES =====";
+         for p in /sys/class/power_supply/*; do [ -d "$p" ] || continue; echo "--- $p"; grep -H . "$p"/{type,status,health,capacity,online,voltage_now,current_now,power_now,energy_now,energy_full,energy_full_design,cycle_count} 2>/dev/null; done; echo;
+         echo "===== CPUFREQ ====="; grep -H . /sys/devices/system/cpu/cpufreq/policy*/{scaling_driver,scaling_governor,scaling_cur_freq,cpuinfo_cur_freq,energy_performance_preference} 2>/dev/null; true'
+
+    collect_optional_cmd root 120 "40-hardware/06-firmware-devices.txt" \
+        "Firmware devices and available metadata" fwupdmgr get-devices --no-unreported-check
+
+    collect_shell root 60 "40-hardware/07-ras-edac.txt" \
+        "Machine-check, EDAC, and RAS counters when available" \
+        'echo "===== EDAC SYSFS ====="; find /sys/devices/system/edac -maxdepth 5 -type f -readable -print -exec cat {} \; 2>/dev/null; echo;
+         echo "===== RAS-MC-CTL ====="; command -v ras-mc-ctl >/dev/null && { ras-mc-ctl --status 2>&1; ras-mc-ctl --errors 2>&1; } || true; echo;
+         echo "===== MCELOG ====="; command -v mcelog >/dev/null && mcelog --client 2>&1 || true'
+
+    collect_shell user 90 "40-hardware/08-power-radio-audio.txt" \
+        "Battery/power, radio, Bluetooth, PipeWire, PulseAudio compatibility, and printing summaries" \
+        'echo "===== RFKILL ====="; command -v rfkill >/dev/null && rfkill list 2>&1 || true; echo;
+         echo "===== UPOWER ====="; command -v upower >/dev/null && upower -d 2>&1 || true; echo;
+         echo "===== BLUETOOTH ====="; command -v bluetoothctl >/dev/null && { timeout 10s bluetoothctl show 2>&1; timeout 10s bluetoothctl devices 2>&1; } || true; echo;
+         echo "===== PIPEWIRE/WIREPLUMBER ====="; command -v wpctl >/dev/null && wpctl status 2>&1 || true; command -v pw-cli >/dev/null && pw-cli info 0 2>&1 || true; echo;
+         echo "===== PULSEAUDIO COMPATIBILITY ====="; command -v pactl >/dev/null && { pactl info 2>&1; pactl list short cards 2>&1; pactl list short sinks 2>&1; pactl list short sources 2>&1; } || true; echo;
+         echo "===== PRINTING ====="; command -v lpstat >/dev/null && lpstat -t 2>&1 || true'
+}
+
+collect_storage() {
+    info "collecting block-device, filesystem, Btrfs/LVM/RAID, and health information"
+
+    collect_shell root 120 "50-storage/00-layout-filesystems.txt" \
+        "Block topology, filesystems, mounts, capacity, inode, swap, and discard state" \
+        'echo "===== LSBLK ====="; lsblk -e 7 -o NAME,KNAME,PATH,TYPE,SIZE,FSTYPE,FSVER,FSAVAIL,FSUSE%,MOUNTPOINTS,MODEL,VENDOR,REV,ROTA,RO,RM,TRAN,DISC-GRAN,DISC-MAX,PHY-SEC,LOG-SEC 2>&1; echo;
+         echo "===== FINDMNT ====="; findmnt -R -o TARGET,SOURCE,FSTYPE,OPTIONS,VFS-OPTIONS,FS-OPTIONS,PROPAGATION 2>&1; echo;
+         echo "===== DF CAPACITY ====="; df -hT 2>&1; echo;
+         echo "===== DF INODES ====="; df -hiT 2>&1; echo;
+         echo "===== SWAP ====="; swapon --show --bytes 2>&1; echo;
+         echo "===== MOUNTS ====="; cat /proc/self/mountinfo 2>/dev/null; echo;
+         echo "===== MDSTAT ====="; cat /proc/mdstat 2>/dev/null; echo;
+         echo "===== DISKSTATS ====="; cat /proc/diskstats 2>/dev/null'
+
+    collect_shell root 180 "50-storage/01-filesystem-health.txt" \
+        "Read-only Btrfs, XFS, LVM, MD RAID, ZFS, and device-mapper status" \
+        'echo "===== BTRFS =====";
+         if command -v btrfs >/dev/null; then
+           while IFS= read -r mp; do [ -n "$mp" ] || continue; echo "----- $mp -----"; btrfs filesystem show "$mp" 2>&1; btrfs filesystem usage -b "$mp" 2>&1; btrfs device stats "$mp" 2>&1; echo; done < <(findmnt -rn -t btrfs -o TARGET 2>/dev/null | sort -u);
+         fi; echo;
+         echo "===== XFS =====";
+         if command -v xfs_info >/dev/null; then while IFS= read -r mp; do [ -n "$mp" ] && { echo "----- $mp -----"; xfs_info "$mp" 2>&1; }; done < <(findmnt -rn -t xfs -o TARGET 2>/dev/null | sort -u); fi; echo;
+         echo "===== LVM ====="; command -v pvs >/dev/null && pvs -a -o +devices,segtype,lv_health_status 2>&1 || true; command -v vgs >/dev/null && vgs -a -o +vg_attr,vg_mda_free,vg_mda_size 2>&1 || true; command -v lvs >/dev/null && lvs -a -o +devices,segtype,lv_health_status,data_percent,metadata_percent 2>&1 || true; echo;
+         echo "===== MD RAID ====="; command -v mdadm >/dev/null && mdadm --detail --scan --verbose 2>&1 || true; echo;
+         echo "===== ZFS ====="; command -v zpool >/dev/null && { zpool status -v 2>&1; zpool list 2>&1; } || true; echo;
+         echo "===== DEVICE MAPPER ====="; command -v dmsetup >/dev/null && { dmsetup info -c 2>&1; dmsetup table 2>&1; } || true'
+
+    collect_shell root 60 "50-storage/02-udev-block-properties.txt" \
+        "Selected udev properties for physical block devices" \
+        'for dev in $(lsblk -dn -o PATH,TYPE 2>/dev/null | awk "\$2 == \"disk\" {print \$1}" | head -n 32); do echo "===== $dev ====="; udevadm info --query=property --name="$dev" 2>&1 | grep -Ev "^(ID_SERIAL=|ID_SERIAL_SHORT=|ID_WWN=|ID_WWN_WITH_EXTENSION=)"; echo; done'
+
+    if (( COLLECT_SMART == 1 )); then
+        collect_smart_health
+    else
+        printf 'SMART/NVMe health collection disabled by --no-smart.\n' > "$BUNDLE_DIR/50-storage/03-smart-health.txt"
+    fi
+}
+
+collect_smart_health() {
+    local outfile="$BUNDLE_DIR/50-storage/03-smart-health.txt"
+    if ! have smartctl && ! have nvme; then
+        printf 'Neither smartctl nor nvme is installed. Install smartmontools and/or nvme-cli for device health data.\n' > "$outfile"
+        record_optional_skip "smartctl/nvme — storage device health"
+        return
+    fi
+
+    {
+        echo "Description: Read-only SMART and NVMe health/error metadata; no self-test is started"
+        echo "Captured:    $(date --iso-8601=ns 2>/dev/null || date)"
+        echo
+
+        if have smartctl; then
+            echo "===== SMARTCTL SCAN ====="
+            run_root timeout --signal=TERM --kill-after=5s 30s smartctl --scan-open 2>&1 || true
+            echo
+            # Preserve the optional device type emitted by --scan-open (for
+            # example "-d sat" or "-d megaraid,0"), rather than retaining only
+            # the first /dev path. This matters for USB bridges and RAID HBAs.
+            mapfile -t smart_specs < <(
+                run_root timeout --signal=TERM --kill-after=5s 30s smartctl --scan-open 2>/dev/null |
+                    sed -E 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d' |
+                    head -n 24
+            )
+            local spec
+            local -a spec_args=()
+            for spec in "${smart_specs[@]:-}"; do
+                [[ -n "$spec" ]] || continue
+                read -r -a spec_args <<< "$spec"
+                [[ "${spec_args[0]:-}" == /dev/* ]] || continue
+                echo "================================================================================"
+                echo "SMART: $spec"
+                echo "================================================================================"
+                run_root timeout --signal=TERM --kill-after=5s 35s smartctl -x "${spec_args[@]}" 2>&1 || true
+                echo
+            done
+        fi
+
+        if have nvme; then
+            echo "===== NVME LIST ====="
+            run_root timeout --signal=TERM --kill-after=5s 30s nvme list 2>&1 || true
+            echo
+            mapfile -t nvme_devices < <(lsblk -dn -o PATH,TYPE 2>/dev/null | awk '$2 == "disk" && $1 ~ /\/dev\/nvme/ {print $1}' | head -n 16)
+            local ndev
+            for ndev in "${nvme_devices[@]:-}"; do
+                [[ -n "$ndev" ]] || continue
+                echo "================================================================================"
+                echo "NVME: $ndev"
+                echo "================================================================================"
+                run_root timeout --signal=TERM --kill-after=5s 30s nvme smart-log "$ndev" 2>&1 || true
+                run_root timeout --signal=TERM --kill-after=5s 30s nvme error-log "$ndev" --log-entries=64 2>&1 || true
+                echo
+            done
+        fi
+    } > "$outfile" 2>&1
+}
+
+collect_graphics_input() {
+    info "collecting graphics, display server, desktop session, DRM, and input state"
+
+    collect_shell root 120 "60-graphics-input/00-gpu-drm.txt" \
+        "Graphics PCI devices, loaded drivers, DRM connectors, and graphics module parameters" \
+        'echo "===== GRAPHICS PCI ====="; command -v lspci >/dev/null && lspci -nnk 2>&1 | grep -A8 -Ei "VGA|3D|Display" || true; echo;
+         echo "===== GRAPHICS MODULES ====="; lsmod 2>&1 | grep -Ei "nvidia|nouveau|amdgpu|radeon|i915|xe|drm" || true; echo;
+         echo "===== DRM CLASS ====="; ls -l /sys/class/drm 2>&1; echo;
+         for f in /sys/class/drm/card*-*/status /sys/class/drm/card*-*/enabled /sys/class/drm/card*-*/modes; do [ -r "$f" ] || continue; echo "----- $f -----"; cat "$f"; done; echo;
+         echo "===== DRM DEBUG CLIENTS ====="; for f in /sys/kernel/debug/dri/*/clients; do [ -r "$f" ] && { echo "----- $f -----"; cat "$f"; }; done; echo;
+         echo "===== NVIDIA MODULE PARAMETERS ====="; for f in /sys/module/nvidia*/parameters/*; do [ -r "$f" ] || continue; printf "%s=" "$f"; cat "$f"; done; echo;
+         echo "===== AMDGPU MODULE PARAMETERS ====="; for f in /sys/module/amdgpu/parameters/*; do [ -r "$f" ] || continue; printf "%s=" "$f"; cat "$f"; done; echo;
+         echo "===== I915/XE MODULE PARAMETERS ====="; for f in /sys/module/i915/parameters/* /sys/module/xe/parameters/*; do [ -r "$f" ] || continue; printf "%s=" "$f"; cat "$f"; done'
+
+    collect_optional_shell user 90 "60-graphics-input/01-nvidia-smi.txt" \
+        "NVIDIA driver, GPU, process, temperature, memory, and PCIe state" nvidia-smi \
+        'echo "===== NVIDIA-SMI SUMMARY ====="; nvidia-smi 2>&1; echo; echo "===== NVIDIA-SMI QUERY ====="; nvidia-smi -q 2>&1'
+
+    collect_shell user 120 "60-graphics-input/02-desktop-session.txt" \
+        "Desktop environment, GNOME/Mutter/GDM versions, extension state, and session bus responsiveness" \
+        'echo "===== SESSION VARIABLES ====="; env | grep -E "^(XDG_|WAYLAND_DISPLAY|DISPLAY|DESKTOP_SESSION|GDMSESSION)=" | sort; echo;
+         echo "===== DESKTOP PROCESSES ====="; ps -eo pid,ppid,stat,pcpu,pmem,comm,args | grep -Ei "gnome-shell|mutter|kwin|plasmashell|Xorg|Xwayland|gdm|sddm|wayland" | grep -v grep; echo;
+         echo "===== GNOME VERSIONS ====="; command -v gnome-shell >/dev/null && gnome-shell --version 2>&1 || true; rpm -q gnome-shell mutter gdm 2>&1 || true; echo;
+         echo "===== GNOME EXTENSIONS ENABLED ====="; command -v gnome-extensions >/dev/null && gnome-extensions list --enabled 2>&1 || true; echo;
+         echo "===== GNOME EXTENSIONS DISABLED ====="; command -v gnome-extensions >/dev/null && gnome-extensions list --disabled 2>&1 || true; echo;
+         if command -v gnome-extensions >/dev/null; then for ext in $(gnome-extensions list 2>/dev/null); do echo "----- $ext -----"; gnome-extensions info "$ext" 2>&1; done; fi; echo;
+         echo "===== GNOME EXTENSION SETTINGS ====="; command -v gsettings >/dev/null && { gsettings get org.gnome.shell enabled-extensions 2>&1; gsettings get org.gnome.shell disabled-extensions 2>&1; gsettings get org.gnome.shell disable-user-extensions 2>&1; } || true; echo;
+         echo "===== GNOME EXTENSION DCONF ====="; command -v dconf >/dev/null && dconf dump /org/gnome/shell/extensions/ 2>&1 || true; echo;
+         echo "===== GNOME SHELL DBUS PING ====="; command -v gdbus >/dev/null && timeout 8s gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell --method org.freedesktop.DBus.Peer.Ping 2>&1 || true'
+
+    collect_optional_cmd user 20 "60-graphics-input/03-opengl.txt" \
+        "OpenGL renderer and driver summary" glxinfo -B
+
+    collect_optional_cmd user 30 "60-graphics-input/04-vulkan.txt" \
+        "Vulkan instance and device summary" vulkaninfo --summary
+
+    collect_shell root 90 "60-graphics-input/05-input-devices.txt" \
+        "Kernel input devices, USB HID topology, and libinput inventory" \
+        'echo "===== /PROC/BUS/INPUT/DEVICES ====="; cat /proc/bus/input/devices 2>&1; echo;
+         echo "===== INPUT CLASS ====="; find /sys/class/input -maxdepth 2 -type f \( -name name -o -name phys -o -name uniq -o -name properties \) -print -exec cat {} \; 2>/dev/null; echo;
+         echo "===== LIBINPUT ====="; command -v libinput >/dev/null && libinput list-devices 2>&1 || true; echo;
+         echo "===== USB TREE ====="; command -v lsusb >/dev/null && lsusb -t 2>&1 || true'
+}
+
+collect_network() {
+    info "collecting network, resolver, firewall, and interface-driver state"
+
+    collect_shell root 120 "70-network/00-network-state.txt" \
+        "Interfaces, addresses, routes, policy rules, neighbors, sockets, and resolver state" \
+        'echo "===== IP LINK ====="; ip -details -statistics link 2>&1; echo;
+         echo "===== IP ADDRESS ====="; ip -details address 2>&1; echo;
+         echo "===== ROUTES ====="; ip route show table all 2>&1; ip -6 route show table all 2>&1; echo;
+         echo "===== RULES ====="; ip rule show 2>&1; ip -6 rule show 2>&1; echo;
+         echo "===== NEIGHBORS ====="; ip neigh show 2>&1; ip -6 neigh show 2>&1; echo;
+         echo "===== SOCKET SUMMARY ====="; ss -s 2>&1; echo;
+         echo "===== LISTENING SOCKETS ====="; ss -lntup 2>&1; echo;
+         echo "===== RESOLVER ====="; resolvectl status 2>&1 || true; cat /etc/resolv.conf 2>&1'
+
+    collect_optional_shell user 90 "70-network/01-networkmanager.txt" \
+        "NetworkManager general, radio, device, and active-connection state" nmcli \
+        'echo "===== GENERAL ====="; nmcli general status 2>&1; echo;
+         echo "===== RADIO ====="; nmcli radio all 2>&1; echo;
+         echo "===== DEVICES ====="; nmcli -f GENERAL,WIRED-PROPERTIES,WIFI-PROPERTIES,IP4,IP6 device show 2>&1; echo;
+         echo "===== ACTIVE CONNECTIONS ====="; nmcli -f NAME,UUID,TYPE,DEVICE,STATE,TIMESTAMP connection show --active 2>&1'
+
+    collect_shell root 120 "70-network/02-interface-drivers.txt" \
+        "Per-interface driver, link, offload, and selected statistics" \
+        'if ! command -v ethtool >/dev/null; then echo "ethtool not installed"; exit 0; fi;
+         for p in /sys/class/net/*; do iface=${p##*/}; [ "$iface" = lo ] && continue; echo "================================================================================"; echo "INTERFACE $iface"; echo "================================================================================"; ethtool -i "$iface" 2>&1; ethtool "$iface" 2>&1; ethtool -k "$iface" 2>&1; echo; done'
+
+    collect_shell root 60 "70-network/03-firewall.txt" \
+        "Firewall service and ruleset metadata" \
+        'echo "===== FIREWALLD ====="; command -v firewall-cmd >/dev/null && { firewall-cmd --state 2>&1; firewall-cmd --get-active-zones 2>&1; firewall-cmd --list-all-zones 2>&1; } || true; echo;
+         echo "===== NFTABLES ====="; command -v nft >/dev/null && nft list ruleset 2>&1 || true'
+
+    collect_optional_shell user 30 "70-network/04-wireless.txt" \
+        "Wireless interface and link state; no active scan is performed" iw \
+        'iw dev 2>&1; echo; for i in $(iw dev 2>/dev/null | awk "\$1 == \"Interface\" {print \$2}"); do echo "----- $i -----"; iw dev "$i" link 2>&1; iw dev "$i" info 2>&1; done'
+}
+
+collect_crash_artifacts() {
+    info "collecting coredump metadata, pstore, kdump, ABRT, and shutdown history"
+
+    local target_boot_id
+    target_boot_id="$(cat "$WORK_ROOT/target_boot_id" 2>/dev/null || true)"
+    local match=""
+    if [[ -n "$target_boot_id" ]]; then
+        match="_BOOT_ID=$target_boot_id"
+    fi
+
+    if have coredumpctl; then
+        if [[ -n "$match" ]]; then
+            collect_cmd root 120 "80-crash/00-coredump-list.txt" \
+                "Up to 100 coredump metadata records from the target boot" \
+                coredumpctl --no-pager --reverse -n 100 list "$match"
+            collect_cmd root 180 "80-crash/01-coredump-info.txt" \
+                "Detailed metadata and recorded stack traces for up to 40 target-boot coredumps; binary cores are not copied" \
+                coredumpctl --no-pager --reverse -n 40 info "$match"
+        else
+            collect_cmd root 120 "80-crash/00-coredump-list.txt" \
+                "Up to 100 recent coredump metadata records; target boot ID was unavailable" \
+                coredumpctl --no-pager --reverse -n 100 list
+            collect_cmd root 180 "80-crash/01-coredump-info.txt" \
+                "Detailed metadata for up to 40 recent coredumps; binary cores are not copied" \
+                coredumpctl --no-pager --reverse -n 40 info
+        fi
+    else
+        printf 'coredumpctl is not installed.\n' > "$BUNDLE_DIR/80-crash/00-coredump-list.txt"
+        printf 'coredumpctl is not installed.\n' > "$BUNDLE_DIR/80-crash/01-coredump-info.txt"
+        record_optional_skip "coredumpctl — process crash metadata"
+    fi
+
+    collect_shell root 120 "80-crash/02-pstore.txt" \
+        "Persistent firmware/kernel crash records from pstore; text content is capped per file" \
+        'echo "===== PSTORE FILES =====";
+         for base in /sys/fs/pstore /var/lib/systemd/pstore; do
+           [ -d "$base" ] || continue;
+           find "$base" -maxdepth 1 -type f -printf "%s %TY-%Tm-%Td %TH:%TM:%TS %p\n" 2>/dev/null;
+           while IFS= read -r -d "" f; do echo "----- $f -----"; head -c 16777216 "$f" 2>/dev/null; echo; done < <(find "$base" -maxdepth 1 -type f -print0 2>/dev/null);
+         done; echo;
+         echo "===== SYSTEMD-PSTORE STATUS ====="; systemctl status systemd-pstore.service --no-pager -l 2>&1 || true'
+
+    collect_shell root 120 "80-crash/03-kdump-var-crash.txt" \
+        "Kdump status and /var/crash inventory; vmcore binaries are explicitly excluded" \
+        'echo "===== KDUMP STATUS ====="; command -v kdumpctl >/dev/null && kdumpctl status 2>&1 || true; systemctl status kdump.service --no-pager -l 2>&1; echo;
+         echo "===== /VAR/CRASH INVENTORY ====="; find /var/crash -xdev -maxdepth 5 -printf "%y %s %TY-%Tm-%Td %TH:%TM:%TS %p\n" 2>/dev/null | sort; echo;
+         echo "===== VMCORE-DMESG/TEXT REPORTS =====";
+         while IFS= read -r -d "" f; do case "$f" in */vmcore) continue;; esac; size=$(stat -c %s "$f" 2>/dev/null || echo 0); [ "$size" -le 33554432 ] || continue; echo "----- $f -----"; head -c 33554432 "$f" 2>/dev/null; echo; done < <(find /var/crash -xdev -maxdepth 5 -type f \( -iname "*dmesg*" -o -iname "*backtrace*" -o -iname "*.txt" -o -iname "*.log" \) -print0 2>/dev/null)'
+
+    collect_shell root 90 "80-crash/04-abrt.txt" \
+        "ABRT problem summaries and spool inventory; private crash payloads are not copied" \
+        'echo "===== ABRT CLI ====="; command -v abrt-cli >/dev/null && abrt-cli list 2>&1 || true; echo;
+         echo "===== ABRT SPOOL INVENTORY ====="; find /var/spool/abrt -xdev -maxdepth 3 -printf "%y %s %TY-%Tm-%Td %TH:%TM:%TS %p\n" 2>/dev/null | sort | tail -n 5000 || true'
+
+    collect_shell root 60 "80-crash/05-coredump-storage.txt" \
+        "Coredump storage size and filenames only; no core binary content" \
+        'du -sh /var/lib/systemd/coredump 2>&1; find /var/lib/systemd/coredump -maxdepth 1 -type f -printf "%s %TY-%Tm-%Td %TH:%TM:%TS %f\n" 2>/dev/null | sort -nr | head -n 500'
+
+    collect_shell root 60 "80-crash/06-shutdown-reboot-history.txt" \
+        "Recent boot, reboot, shutdown, crash, and login history" \
+        'last -x -F -n 200 2>&1; echo; echo "===== WHO BOOT ====="; who -b 2>&1'
+}
+
+collect_configuration() {
+    info "collecting selected diagnostic configuration without credentials"
+
+    collect_shell root 120 "90-config/00-kernel-system-config.txt" \
+        "Kernel command line, boot loader, sysctl, module, dracut, fstab, and crypttab configuration" \
+        'for f in /etc/fstab /etc/crypttab /etc/default/grub /etc/kernel/cmdline /etc/sysctl.conf; do [ -r "$f" ] || continue; echo "===== $f ====="; cat "$f"; echo; done;
+         for pattern in "/etc/sysctl.d/*.conf" "/usr/lib/sysctl.d/*.conf" "/etc/modprobe.d/*.conf" "/usr/lib/modprobe.d/*.conf" "/etc/dracut.conf.d/*.conf"; do for f in $pattern; do [ -r "$f" ] || continue; echo "===== $f ====="; cat "$f"; echo; done; done'
+
+    collect_shell root 120 "90-config/01-systemd-effective-config.txt" \
+        "Effective systemd coredump, journald, logind, sleep, OOM, and system configuration" \
+        'for name in systemd/coredump.conf systemd/journald.conf systemd/logind.conf systemd/sleep.conf systemd/oomd.conf systemd/system.conf systemd/user.conf; do echo "===== $name ====="; systemd-analyze cat-config "$name" 2>&1; echo; done'
+
+    collect_shell root 90 "90-config/02-systemd-delta.txt" \
+        "Local overrides of vendor systemd units and configuration" \
+        'systemd-delta --no-pager 2>&1'
+
+    collect_shell root 60 "90-config/03-limits-coredump.txt" \
+        "Resource limits and effective core-dump policy" \
+        'echo "===== INVOKING SHELL ULIMIT ====="; ulimit -a; echo;
+         echo "===== PID 1 LIMITS ====="; cat /proc/1/limits 2>/dev/null; echo;
+         echo "===== CORE PATTERN ====="; sysctl kernel.core_pattern kernel.core_pipe_limit fs.suid_dumpable 2>&1; echo;
+         echo "===== COREDUMP CONFIG ====="; systemd-analyze cat-config systemd/coredump.conf 2>&1'
+}
+
+write_quick_summary() {
+    info "building an index and machine-generated indicator summary"
+
+    local journal="$BUNDLE_DIR/10-journal/01-target-system-journal.txt"
+    local kernel="$BUNDLE_DIR/10-journal/02-target-kernel-journal.txt"
+    local summary="$BUNDLE_DIR/01-quick-indicators.txt"
+
+    count_re() {
+        local regex="$1"
+        grep -Eic "$regex" "$journal" "$kernel" 2>/dev/null | awk -F: '{s += $NF} END {print s+0}'
+    }
+
+    {
+        echo "This file contains mechanical counts, not a diagnosis. Inspect the referenced logs."
+        echo
+        printf '%-42s %s\n' "Kernel panic/Oops/BUG/Call Trace:" "$(count_re 'kernel panic|panic - not syncing|Oops:|kernel BUG|Call Trace:')"
+        printf '%-42s %s\n' "Soft/hard lockup, RCU, hung task:" "$(count_re 'soft lockup|hard LOCKUP|RCU.*stall|hung task|blocked for more than')"
+        printf '%-42s %s\n' "OOM and killed-process events:" "$(count_re 'out of memory|oom-kill|Killed process')"
+        printf '%-42s %s\n' "NVIDIA Xid/fallen-off-bus:" "$(count_re 'NVRM.*Xid|Xid \(|fallen off the bus')"
+        printf '%-42s %s\n' "Other GPU/DRM timeout/reset/fault:" "$(count_re '(amdgpu|i915|xe|drm|GPU).*(timeout|reset|hang|fault|failed)')"
+        printf '%-42s %s\n' "NVMe/block I/O errors/timeouts:" "$(count_re 'nvme.*(timeout|reset|error|abort)|I/O error|Buffer I/O|blk_update')"
+        printf '%-42s %s\n' "Filesystem error/corruption indicators:" "$(count_re 'BTRFS.*(error|corrupt|csum|abort)|EXT4-fs.*error|XFS.*error|read-only file system')"
+        printf '%-42s %s\n' "PCIe/MCE/EDAC hardware errors:" "$(count_re 'AER:|PCIe Bus Error|mce:|Machine check|Hardware Error|EDAC')"
+        printf '%-42s %s\n' "Process crashes/coredumps/segfaults:" "$(count_re 'segfault|dumped core|systemd-coredump|Process .* dumped core')"
+        printf '%-42s %s\n' "Timeout/unresponsive messages:" "$(count_re 'timed out|timeout|unresponsive|not responding')"
+        printf '%-42s %s\n' "SysRq records:" "$(count_re 'sysrq|Magic SysRq')"
+        echo
+        echo "Main files to inspect first:"
+        echo "  10-journal/11-suspected-events.txt"
+        echo "  10-journal/12-repeated-messages.txt"
+        echo "  10-journal/05-target-last-10000.txt"
+        echo "  20-system/02-service-state.txt"
+        if [[ "$MODE" == "live" ]]; then
+            echo "  30-runtime/00-processes-by-cpu.txt"
+            echo "  30-runtime/03-memory-pressure.txt"
+            echo "  30-runtime/09-top-process-details.txt"
+        fi
+        echo "  80-crash/00-coredump-list.txt"
+        echo "  80-crash/02-pstore.txt"
+    } > "$summary"
+
+    {
+        echo -e "SIZE_BYTES\tPATH"
+        find "$BUNDLE_DIR" -type f -printf '%s\t%P\n' | sort -nr
+    } > "$BUNDLE_DIR/96-file-index.txt"
+}
+
+sanitize_bundle() {
+    if (( REDACT == 0 )); then
+        printf 'Best-effort redaction was disabled with --no-redact.\n' > "$BUNDLE_DIR/95-redaction-report.txt"
+        return
+    fi
+
+    if ! have python3; then
+        warn "python3 is unavailable; only minimal sed-based redaction can be performed"
+        record_optional_skip "python3 — full best-effort redaction"
+        local user_escaped host_escaped
+        user_escaped="$(printf '%s' "$(id -un)" | sed 's/[][\\.^$*+?{}|()]/\\&/g')"
+        host_escaped="$(printf '%s' "$(hostname 2>/dev/null || true)" | sed 's/[][\\.^$*+?{}|()]/\\&/g')"
+        find "$BUNDLE_DIR" -type f -print0 | while IFS= read -r -d '' f; do
+            sed -E -i \
+                -e "s#/home/${user_escaped}#/home/<USER>#g" \
+                -e "s/${host_escaped}/<HOSTNAME>/g" \
+                -e 's/([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}/<MAC>/g' \
+                -e 's/([0-9]{1,3}\.){3}[0-9]{1,3}/<IPv4>/g' \
+                "$f" 2>/dev/null || true
+        done
+        printf 'Minimal sed-based redaction completed because python3 was unavailable.\n' > "$BUNDLE_DIR/95-redaction-report.txt"
+        return
+    fi
+
+    info "performing best-effort privacy redaction"
+    python3 - "$BUNDLE_DIR" "$(id -un)" "$(hostname 2>/dev/null || true)" <<'PY'
+import ipaddress
+import os
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+
+root = Path(sys.argv[1])
+username = sys.argv[2]
+hostname = sys.argv[3]
+counts = Counter()
+maps = {"ipv4": {}, "ipv6": {}, "mac": {}, "ssid": {}}
+
+user_pat = re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(username)}(?![A-Za-z0-9_.-])") if username else None
+host_pat = re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(hostname)}(?![A-Za-z0-9_.-])", re.I) if hostname else None
+mac_re = re.compile(r"(?i)(?<![0-9a-f])(?:[0-9a-f]{2}:){5}[0-9a-f]{2}(?![0-9a-f])")
+ipv4_re = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:/[0-9]{1,2})?(?![0-9.])")
+# Match an entire colon-delimited token only at conservative token boundaries.
+# Validation below is delegated to ipaddress.  Requiring a decimal digit avoids
+# corrupting C++ symbols such as "dead::beef", which are syntactically valid
+# abbreviated IPv6 addresses but diagnostically important in stack traces.
+ipv6_re = re.compile(
+    r"(?i)(?<![0-9A-Za-z_.])(?=[0-9A-Fa-f:.%/]*[0-9])(?:[0-9A-Fa-f:.]+)(?:%[0-9A-Za-z_.-]+)?(?:/[0-9]{1,3})?(?![0-9A-Za-z_.:-])"
+)
+secret_kv_re = re.compile(
+    r"(?i)(\b(?:password|passwd|passphrase|token|access[_-]?token|refresh[_-]?token|secret|api[_-]?key|client[_-]?secret|authorization)\b\s*(?:=|:)\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+secret_arg_re = re.compile(
+    r"(?i)((?:--|-D)(?:password|passwd|passphrase|token|access-token|refresh-token|secret|api-key|client-secret)(?:=|\s+))(?:\"[^\"]*\"|'[^']*'|\S+)"
+)
+bearer_re = re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]+")
+url_userinfo_re = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/@\s:]+:[^/@\s]+@")
+serial_line_re = re.compile(r"(?i)^([ \t]*(?:Serial Number|SerialNumber|Asset Tag|Product UUID|System UUID|Machine ID|ID_SERIAL|ID_SERIAL_SHORT|ID_WWN(?:_WITH_EXTENSION)?)[ \t]*[:=][ \t]*).*$")
+ssid_line_re = re.compile(r"(?i)^([ \t]*(?:SSID|GENERAL\.CONNECTION|802-11-wireless\.ssid)[ \t]*[:=][ \t]*)(.+)$")
+
+
+def mapped(kind: str, value: str) -> str:
+    table = maps[kind]
+    if value not in table:
+        table[value] = f"<{kind.upper()}_{len(table) + 1}>"
+    return table[value]
+
+
+def redact_ipv4(match: re.Match[str]) -> str:
+    value = match.group(0)
+    address = value.split("/", 1)[0]
+    try:
+        ipaddress.IPv4Address(address)
+    except ValueError:
+        return value
+    counts["IPv4 addresses"] += 1
+    return mapped("ipv4", value)
+
+
+def redact_ipv6(match: re.Match[str]) -> str:
+    value = match.group(0)
+    address_with_scope = value.split("/", 1)[0]
+    address = address_with_scope.split("%", 1)[0]
+    try:
+        ipaddress.IPv6Address(address)
+    except ValueError:
+        return value
+    counts["IPv6 addresses"] += 1
+    return mapped("ipv6", value.lower())
+
+
+def redact_mac(match: re.Match[str]) -> str:
+    counts["MAC addresses"] += 1
+    return mapped("mac", match.group(0).lower())
+
+
+def redact_line(line: str) -> str:
+    original = line
+
+    if username:
+        home_path = f"/home/{username}"
+        if home_path in line:
+            counts["home paths"] += line.count(home_path)
+            line = line.replace(home_path, "/home/<USER>")
+        line, n = user_pat.subn("<USER>", line)
+        counts["usernames"] += n
+
+    if hostname:
+        line, n = host_pat.subn("<HOSTNAME>", line)
+        counts["hostnames"] += n
+
+    line = mac_re.sub(redact_mac, line)
+    line = ipv4_re.sub(redact_ipv4, line)
+    line = ipv6_re.sub(redact_ipv6, line)
+
+    m = serial_line_re.match(line)
+    if m:
+        counts["serial/UUID identity lines"] += 1
+        line = m.group(1) + "<REDACTED>\n" if line.endswith("\n") else m.group(1) + "<REDACTED>"
+
+    m = ssid_line_re.match(line)
+    if m and m.group(2).strip() not in {"--", "", "(none)"}:
+        value = m.group(2).rstrip("\n")
+        suffix = "\n" if line.endswith("\n") else ""
+        counts["network/SSID names"] += 1
+        line = m.group(1) + mapped("ssid", value) + suffix
+
+    line, n = secret_kv_re.subn(r"\1<REDACTED>", line)
+    counts["secret key/value patterns"] += n
+    line, n = secret_arg_re.subn(r"\1<REDACTED>", line)
+    counts["secret command arguments"] += n
+    line, n = bearer_re.subn(r"\1<REDACTED>", line)
+    counts["bearer tokens"] += n
+    line, n = url_userinfo_re.subn(r"\1<REDACTED>@", line)
+    counts["URL credentials"] += n
+
+    if line != original:
+        counts["lines changed"] += 1
+    return line
+
+
+for path in sorted(root.rglob("*")):
+    if not path.is_file() or path.name == "95-redaction-report.txt":
+        continue
+    try:
+        with path.open("rb") as probe:
+            sample = probe.read(8192)
+        if b"\x00" in sample:
+            counts["binary files skipped"] += 1
+            continue
+
+        temp = path.with_name(path.name + ".redacting")
+        with path.open("r", encoding="utf-8", errors="replace") as src, temp.open("w", encoding="utf-8", errors="replace") as dst:
+            for line in src:
+                dst.write(redact_line(line))
+        os.chmod(temp, path.stat().st_mode)
+        os.replace(temp, path)
+        counts["text files processed"] += 1
+    except Exception as exc:  # Diagnostic collection must continue.
+        counts["files with redaction errors"] += 1
+        with (root / "98-collection-errors.txt").open("a", encoding="utf-8") as err:
+            err.write(f"redaction\trc=1\t{path}: {exc}\n")
+
+report = root / "95-redaction-report.txt"
+with report.open("w", encoding="utf-8") as out:
+    out.write("Best-effort redaction completed. This is not a guarantee that all sensitive data was removed.\n")
+    out.write("The collector intentionally does not read shell history, browser data, source files, credentials, or core/vmcore binaries.\n\n")
+    for key in sorted(counts):
+        out.write(f"{key}: {counts[key]}\n")
+PY
+}
+
+finalize_archive() {
+    info "creating compressed archive"
+
+    # Update indexes after redaction so the included sizes match final text files.
+    {
+        echo -e "SIZE_BYTES\tPATH"
+        find "$BUNDLE_DIR" -type f -printf '%s\t%P\n' | sort -nr
+    } > "$BUNDLE_DIR/96-file-index.txt"
+
+    local temp_archive="$WORK_ROOT/${BUNDLE_NAME}.tar.gz"
+    tar -C "$WORK_ROOT" -czf "$temp_archive" "$BUNDLE_NAME" || die "failed to create archive"
+    mv -- "$temp_archive" "$ARCHIVE_PATH" || die "failed to move archive into the home directory"
+
+    printf '\n'
+    info "collection complete"
+    printf 'Archive: %s\n' "$ARCHIVE_PATH"
+    printf 'Size:    '
+    du -h "$ARCHIVE_PATH" | awk '{print $1}'
+    printf '\nUpload this single .tar.gz file for analysis.\n'
+}
+
+main() {
+    parse_arguments "$@"
+    require_basics
+    setup_privileges
+    setup_workspace
+    write_manifest
+
+    if [[ "$MODE" == "post-reboot" ]]; then
+        local previous_boot_id
+        previous_boot_id="$(cat "$WORK_ROOT/target_boot_id" 2>/dev/null || true)"
+        if [[ -z "$previous_boot_id" ]]; then
+            warn "no previous boot is available in the journal; persistent journaling may be disabled or logs may have been vacuumed"
+            printf 'No previous boot ID was found. The package still contains current state, pstore, kdump, coredump metadata, and recovery logs.\n' >> "$COLLECTION_ERRORS"
+        fi
+    fi
+
+    collect_journals
+    collect_system_baseline
+    collect_runtime_state
+    collect_hardware
+    collect_storage
+    collect_graphics_input
+    collect_network
+    collect_crash_artifacts
+    collect_configuration
+    write_quick_summary
+    sanitize_bundle
+    finalize_archive
+}
+
+main "$@"
